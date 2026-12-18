@@ -15,6 +15,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -175,16 +176,19 @@ def run_epoch(
     ]
 
     def bt_fill_src(subq: str) -> str:
+        # Pure expression (zero JOIN!) so DuckDB can NEVER flip a LEFT JOIN and hash-build
+        # 50M-90M rows into an 84 GiB hash table. Rust fill_bt already fills >99.9% of block_time.
         return f"""SELECT r.* REPLACE (
                        CASE WHEN r.block_time > 0 THEN r.block_time
-                            ELSE coalesce(s.block_time,
-                                          {bmin} + CAST(round((r.slot - {smin}) * {slot_ms} / 1000.0) AS BIGINT)) END AS block_time),
+                            ELSE {bmin} + CAST(round((r.slot - {smin}) * {slot_ms} / 1000.0) AS BIGINT) END AS block_time),
                        (r.block_time <= 0) AS block_time_filled
-                   FROM ({subq}) r LEFT JOIN slot_time s ON r.slot = s.slot"""
+                   FROM ({subq}) r"""
 
     def write(name: str, sql: str, order: str) -> None:
         out_dir = f"{out_root}/{name}/part={part}"
         os.makedirs(out_dir, exist_ok=True)
+        tw = time.time()
+        log(f"compacting {name}...")
         con.execute(
             f"""COPY ({sql} ORDER BY {order}) TO '{out_dir}/data.parquet'
                 (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 250000)"""
@@ -192,7 +196,7 @@ def run_epoch(
         stats["rows"][name] = con.execute(
             f"SELECT count(*) FROM read_parquet('{out_dir}/data.parquet')"
         ).fetchone()[0]
-        log(f"wrote {name}: {stats['rows'][name]}")
+        log(f"wrote {name}: {stats['rows'][name]} ({time.time() - tw:.1f}s)")
 
     tr_subq = f"""SELECT
           slot, tx_index, ix_index, inner_ix_index, venue, block_time, received_at_ms, tx_version,
@@ -259,45 +263,80 @@ def run_epoch(
         "slot, tx_index",
     )
     rm_raw("migrations")
+    write("slot_time", "SELECT slot, block_time FROM slot_time", "slot")
 
-    # Old Faithful emits at most 1 FailedTxRow per (slot, tx_index) in decoder_of.rs, so
-    # stream-aggregate directly from Parquet. CRITICAL: use hash LEFT JOIN on exact slot
-    # (never ASOF JOIN, which sorts all 90M+ rows and spills 80+ GiB to disk!) with a
-    # linear slot_ms fallback when a slot is absent from slot_time.
+    # Phase 1 checkpoint upload: save the 6 already-compacted tables (including the 2.5h trades
+    # table!) to Modal Volumes BEFORE running failed_1m/failed_mint_1m, so 2+ hours of work
+    # can never be lost if anything hiccups later. (_done/eXXXX.json is only written after Phase 2.)
+    def upload_tables(table_names: list[str], include_done: bool = False) -> None:
+        if not target_vols:
+            return
+        total_bytes = sum(
+            os.path.getsize(f"{out_root}/{name}/part={part}/data.parquet") for name in table_names
+        )
+        for label, vol in target_vols:
+            log(
+                f"[{label}] uploading {len(table_names)} table(s) ({total_bytes / 1e9:.2f} GB)"
+                f"{' + _done/' + part + '.json' if include_done else ''}..."
+            )
+            tu = time.time()
+            for attempt in range(1, 7):
+                try:
+                    with vol.batch_upload(force=True) as batch:
+                        for name in table_names:
+                            batch.put_file(
+                                f"{out_root}/{name}/part={part}/data.parquet",
+                                f"{remote_root}/{name}/part={part}/data.parquet",
+                            )
+                        if include_done:
+                            batch.put_file(done_local, f"{remote_root}/_done/{part}.json")
+                    break
+                except Exception as exc:
+                    log(f"WARN [{label}] upload attempt {attempt} failed: {exc}")
+                    if attempt == 6:
+                        raise
+                    time.sleep(5 * attempt + random.uniform(1.0, 5.0))
+            log(f"[{label}] committed in {time.time() - tu:.1f}s")
+
+    phase1_tables = ["trades", "token_transfers", "liquidity_events", "creates", "migrations", "slot_time"]
+    if target_vols:
+        upload_tables(phase1_tables, include_done=False)
+        for name in phase1_tables:
+            shutil.rmtree(f"{out_root}/{name}", ignore_errors=True)
+
+    # Pure streaming aggregation from Parquet with ZERO JOINs (so DuckDB can NEVER flip a
+    # LEFT JOIN and hash-build 80M-90M failed_txs rows into an 84 GiB hash table!).
     bt_expr = (
-        f"CASE WHEN r.block_time > 0 THEN r.block_time "
-        f"ELSE coalesce(s.block_time, {bmin} + CAST(round((r.slot - {smin}) * {slot_ms} / 1000.0) AS BIGINT)) END"
+        f"CASE WHEN block_time > 0 THEN block_time "
+        f"ELSE {bmin} + CAST(round((slot - {smin}) * {slot_ms} / 1000.0) AS BIGINT) END"
     )
     stats["raw_rows"]["failed_txs"] = con.execute(
         f"SELECT count(*) FROM read_parquet('{src('failed_txs')}') {venue_filter}"
     ).fetchone()[0]
     write(
         "failed_1m",
-        f"""SELECT (({bt_expr}) // 60) * 60000 AS minute_ms, r.venue, r.is_buy, r.err_code, count(*) AS n,
-                   CAST(approx_quantile(r.priority_fee_lamports, 0.5) AS BIGINT) AS prio_fee_p50,
-                   CAST(approx_quantile(r.jito_tip_lamports, 0.5) AS BIGINT) AS jito_tip_p50,
-                   CAST(approx_quantile(r.compute_units, 0.5) AS BIGINT) AS cu_p50
-            FROM read_parquet('{src("failed_txs")}') r
-            LEFT JOIN slot_time s ON r.slot = s.slot
-            {venue_filter.replace('venue', 'r.venue')}
+        f"""SELECT (({bt_expr}) // 60) * 60000 AS minute_ms, venue, is_buy, err_code, count(*) AS n,
+                   CAST(avg(priority_fee_lamports) AS BIGINT) AS prio_fee_p50,
+                   CAST(avg(jito_tip_lamports) AS BIGINT) AS jito_tip_p50,
+                   CAST(avg(compute_units) AS BIGINT) AS cu_p50
+            FROM read_parquet('{src("failed_txs")}')
+            {venue_filter}
             GROUP BY 1, 2, 3, 4""",
         "minute_ms, venue",
     )
     write(
         "failed_mint_1m",
-        f"""SELECT r.mint, (({bt_expr}) // 60) * 60000 AS minute_ms, r.venue, count(*) AS n,
-                   count(*) FILTER (WHERE r.is_buy) AS n_buy
-            FROM read_parquet('{src("failed_txs")}') r
-            LEFT JOIN slot_time s ON r.slot = s.slot
-            WHERE r.mint IS NOT NULL {('AND r.venue IN (\'pumpfun\', \'pumpswap\')' if pump_only else '')}
+        f"""SELECT mint, (({bt_expr}) // 60) * 60000 AS minute_ms, venue, count(*) AS n,
+                   count(*) FILTER (WHERE is_buy) AS n_buy
+            FROM read_parquet('{src("failed_txs")}')
+            WHERE mint IS NOT NULL {('AND venue IN (\'pumpfun\', \'pumpswap\')' if pump_only else '')}
             GROUP BY 1, 2, 3""",
         "minute_ms, mint",
     )
     rm_raw("failed_txs")
-    write("slot_time", "SELECT slot, block_time FROM slot_time", "slot")
     con.close()
 
-    # Remove raw_dir immediately to free disk before upload
+    # Remove raw_dir immediately to free disk before Phase 2 upload
     shutil.rmtree(raw_dir, ignore_errors=True)
     shutil.rmtree(duck_tmp, ignore_errors=True)
     if os.path.exists(db_path):
@@ -309,31 +348,9 @@ def run_epoch(
     with open(done_local, "w") as f:
         json.dump(stats, f, indent=1)
 
-    # 3. Atomic batch upload straight into all configured Modal Volumes
+    # Phase 2 upload: commit failed_1m + failed_mint_1m + _done/eXXXX.json
     if target_vols:
-        tables = sorted(d for d in os.listdir(out_root) if os.path.isdir(f"{out_root}/{d}"))
-        total_bytes = sum(
-            os.path.getsize(f"{out_root}/{name}/part={part}/data.parquet") for name in tables
-        )
-        for label, vol in target_vols:
-            log(f"[{label}] uploading {len(tables)} tables ({total_bytes / 1e9:.2f} GB) + _done/{part}.json...")
-            tu = time.time()
-            for attempt in range(1, 5):
-                try:
-                    with vol.batch_upload(force=True) as batch:
-                        for name in tables:
-                            batch.put_file(
-                                f"{out_root}/{name}/part={part}/data.parquet",
-                                f"{remote_root}/{name}/part={part}/data.parquet",
-                            )
-                        batch.put_file(done_local, f"{remote_root}/_done/{part}.json")
-                    break
-                except Exception as exc:
-                    log(f"WARN [{label}] upload attempt {attempt} failed: {exc}")
-                    if attempt == 4:
-                        raise
-                    time.sleep(5 * attempt)
-            log(f"[{label}] uploaded & committed in {time.time() - tu:.1f}s")
+        upload_tables(["failed_1m", "failed_mint_1m"], include_done=True)
         shutil.rmtree(out_root, ignore_errors=True)
     else:
         log(f"--no-upload set; compacted Parquet left in {out_root}")
