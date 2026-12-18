@@ -17,6 +17,11 @@ on:
         required: false
         default: false
         type: boolean
+      max_slots:
+        description: "Optional smoke-test slot cap (e.g. 5000). Uploads to /v1_smoke instead of /v1"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   plan:
@@ -109,9 +114,13 @@ jobs:
           if [ "${{ inputs.force }}" = "true" ]; then
             FORCE_FLAG="--force"
           fi
+          SMOKE_FLAGS=""
+          if [ -n "${{ inputs.max_slots }}" ]; then
+            SMOKE_FLAGS="--max-slots ${{ inputs.max_slots }} --remote-root /v1_smoke --force"
+          fi
           python intel/backfill/run_epoch_local.py \
             --epoch ${{ matrix.epoch }} \
             --threads 4 \
             --duckdb-mem 11GB \
             --extractor-bin /tmp/bin/old-faithful-extractor \
-            $FORCE_FLAG
+            $FORCE_FLAG $SMOKE_FLAGS

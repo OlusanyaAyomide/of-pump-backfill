@@ -77,6 +77,7 @@ def run_epoch(
     extractor_bin: str | None = None,
     max_slots: int | None = None,
     no_upload: bool = False,
+    remote_root: str = ROOT_REMOTE,
 ) -> dict:
     t0 = time.time()
     part = f"e{epoch}"
@@ -87,7 +88,7 @@ def run_epoch(
     vols = [] if no_upload else get_modal_volumes()
     target_vols = []
     for label, v in vols:
-        if not force and remote_done_exists(v, part):
+        if not force and remote_root == ROOT_REMOTE and remote_done_exists(v, part):
             log(f"[{label}] already has _done/{part}.json")
         else:
             target_vols.append((label, v))
@@ -176,10 +177,10 @@ def run_epoch(
     def bt_fill_src(subq: str) -> str:
         return f"""SELECT r.* REPLACE (
                        CASE WHEN r.block_time > 0 THEN r.block_time
-                            ELSE coalesce(s.block_time + CAST(round((r.slot - s.slot) * {slot_ms} / 1000.0) AS BIGINT),
-                                          {bmin}) END AS block_time),
+                            ELSE coalesce(s.block_time,
+                                          {bmin} + CAST(round((r.slot - {smin}) * {slot_ms} / 1000.0) AS BIGINT)) END AS block_time),
                        (r.block_time <= 0) AS block_time_filled
-                   FROM ({subq}) r ASOF LEFT JOIN slot_time s ON r.slot >= s.slot"""
+                   FROM ({subq}) r LEFT JOIN slot_time s ON r.slot = s.slot"""
 
     def write(name: str, sql: str, order: str) -> None:
         out_dir = f"{out_root}/{name}/part={part}"
@@ -260,30 +261,36 @@ def run_epoch(
     rm_raw("migrations")
 
     # Old Faithful emits at most 1 FailedTxRow per (slot, tx_index) in decoder_of.rs, so
-    # stream-aggregate directly from Parquet without materializing a 90M-row temp table or
-    # running an 80GB external sort for a no-op QUALIFY dedup.
-    ft_subq = f"""SELECT slot, block_time, venue, mint, err_code, is_buy,
-               priority_fee_lamports, jito_tip_lamports, compute_units
-        FROM read_parquet('{src("failed_txs")}') {venue_filter}"""
+    # stream-aggregate directly from Parquet. CRITICAL: use hash LEFT JOIN on exact slot
+    # (never ASOF JOIN, which sorts all 90M+ rows and spills 80+ GiB to disk!) with a
+    # linear slot_ms fallback when a slot is absent from slot_time.
+    bt_expr = (
+        f"CASE WHEN r.block_time > 0 THEN r.block_time "
+        f"ELSE coalesce(s.block_time, {bmin} + CAST(round((r.slot - {smin}) * {slot_ms} / 1000.0) AS BIGINT)) END"
+    )
     stats["raw_rows"]["failed_txs"] = con.execute(
         f"SELECT count(*) FROM read_parquet('{src('failed_txs')}') {venue_filter}"
     ).fetchone()[0]
     write(
         "failed_1m",
-        f"""WITH f AS ({bt_fill_src(ft_subq)})
-            SELECT (block_time // 60) * 60000 AS minute_ms, venue, is_buy, err_code, count(*) AS n,
-                   CAST(approx_quantile(priority_fee_lamports, 0.5) AS BIGINT) AS prio_fee_p50,
-                   CAST(approx_quantile(jito_tip_lamports, 0.5) AS BIGINT) AS jito_tip_p50,
-                   CAST(approx_quantile(compute_units, 0.5) AS BIGINT) AS cu_p50
-            FROM f GROUP BY 1, 2, 3, 4""",
+        f"""SELECT (({bt_expr}) // 60) * 60000 AS minute_ms, r.venue, r.is_buy, r.err_code, count(*) AS n,
+                   CAST(approx_quantile(r.priority_fee_lamports, 0.5) AS BIGINT) AS prio_fee_p50,
+                   CAST(approx_quantile(r.jito_tip_lamports, 0.5) AS BIGINT) AS jito_tip_p50,
+                   CAST(approx_quantile(r.compute_units, 0.5) AS BIGINT) AS cu_p50
+            FROM read_parquet('{src("failed_txs")}') r
+            LEFT JOIN slot_time s ON r.slot = s.slot
+            {venue_filter.replace('venue', 'r.venue')}
+            GROUP BY 1, 2, 3, 4""",
         "minute_ms, venue",
     )
     write(
         "failed_mint_1m",
-        f"""WITH f AS ({bt_fill_src(ft_subq)})
-            SELECT mint, (block_time // 60) * 60000 AS minute_ms, venue, count(*) AS n,
-                   count(*) FILTER (WHERE is_buy) AS n_buy
-            FROM f WHERE mint IS NOT NULL GROUP BY 1, 2, 3""",
+        f"""SELECT r.mint, (({bt_expr}) // 60) * 60000 AS minute_ms, r.venue, count(*) AS n,
+                   count(*) FILTER (WHERE r.is_buy) AS n_buy
+            FROM read_parquet('{src("failed_txs")}') r
+            LEFT JOIN slot_time s ON r.slot = s.slot
+            WHERE r.mint IS NOT NULL {('AND r.venue IN (\'pumpfun\', \'pumpswap\')' if pump_only else '')}
+            GROUP BY 1, 2, 3""",
         "minute_ms, mint",
     )
     rm_raw("failed_txs")
@@ -317,9 +324,9 @@ def run_epoch(
                         for name in tables:
                             batch.put_file(
                                 f"{out_root}/{name}/part={part}/data.parquet",
-                                f"{ROOT_REMOTE}/{name}/part={part}/data.parquet",
+                                f"{remote_root}/{name}/part={part}/data.parquet",
                             )
-                        batch.put_file(done_local, f"{ROOT_REMOTE}/_done/{part}.json")
+                        batch.put_file(done_local, f"{remote_root}/_done/{part}.json")
                     break
                 except Exception as exc:
                     log(f"WARN [{label}] upload attempt {attempt} failed: {exc}")
@@ -344,6 +351,7 @@ def main() -> None:
     ap.add_argument("--extractor-bin", default=None)
     ap.add_argument("--max-slots", type=int, default=None)
     ap.add_argument("--no-upload", action="store_true")
+    ap.add_argument("--remote-root", default=ROOT_REMOTE)
     args = ap.parse_args()
 
     res = run_epoch(
@@ -355,6 +363,7 @@ def main() -> None:
         extractor_bin=args.extractor_bin,
         max_slots=args.max_slots,
         no_upload=args.no_upload,
+        remote_root=args.remote_root,
     )
     print(json.dumps(res, indent=2), flush=True)
 
