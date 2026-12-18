@@ -129,8 +129,13 @@ def run_epoch(
         raise RuntimeError(f"Extractor exited with code {rc} for epoch {epoch}")
     log("extraction complete; compacting into 8-table /v1/ schema with DuckDB")
 
-    # 2. Compact with DuckDB (exact 1:1 parity with intel/jobs/backfill_to_volume.py)
-    con = duckdb.connect(db_path)
+    # 2. Compact with DuckDB (exact 1:1 schema parity with intel/jobs/backfill_to_volume.py,
+    #    tuned for 16GB RAM / 75GB disk GitHub Actions runners: :memory: DB so dropped tables
+    #    reclaim disk immediately, delete raw parquets per-table after writing, and stream
+    #    90M+ failed_txs directly without materializing duplicate 90M-row temp tables).
+    import glob as _glob
+
+    con = duckdb.connect(":memory:")
     con.execute(f"SET temp_directory='{duck_tmp}'")
     con.execute(f"SET memory_limit='{duckdb_mem}'")
     con.execute("SET preserve_insertion_order=false")
@@ -138,35 +143,24 @@ def run_epoch(
     def src(tbl: str) -> str:
         return f"{raw_dir}/{tbl}_e{epoch}_p*.parquet"
 
+    def rm_raw(tbl: str) -> None:
+        for p in _glob.glob(src(tbl)):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
     venue_filter = "WHERE venue IN ('pumpfun', 'pumpswap')" if pump_only else ""
     stats: dict = {"part": part, "complete": True, "pump_only": pump_only, "rows": {}, "raw_rows": {}}
 
+    # Build tiny slot_time table first (~432k rows, <10 MB) directly from parquet scans
     con.execute(
-        f"""CREATE TABLE tr AS SELECT
-              slot, tx_index, ix_index, inner_ix_index, venue, block_time, received_at_ms, tx_version,
-              pool_address, trader, (signer = trader) AS signer_is_trader, mint, is_buy,
-              leg_sol_lamports, leg_token_raw, trader_net_sol_lamports, token_decimals, is_left_censored,
-              post_sol_reserve, post_token_reserve, virtual_sol_reserve, virtual_token_reserve,
-              dlmm_active_bin_id, dlmm_bin_step, protocol_fee_bps, lp_fee_bps, creator_fee_bps,
-              tx_fee_lamports, priority_fee_lamports, jito_tip_lamports, compute_units, slippage_limit_raw,
-              program_ids, fee_accounts
-            FROM read_parquet('{src("trades")}') {venue_filter}"""
-    )
-    stats["raw_rows"]["trades"] = con.execute("SELECT count(*) FROM tr").fetchone()[0]
-
-    con.execute(
-        f"""CREATE TABLE tt AS SELECT slot, tx_index, ix_index, inner_ix_index, block_time, received_at_ms,
-                   mint, from_owner, to_owner, amount_raw, kind, is_swap_tx
-            FROM read_parquet('{src("token_transfers")}')"""
-    )
-    stats["raw_rows"]["token_transfers"] = con.execute("SELECT count(*) FROM tt").fetchone()[0]
-
-    con.execute(
-        """CREATE TABLE slot_time AS
-           SELECT slot, max(block_time) AS block_time FROM (
-               SELECT slot, block_time FROM tr WHERE block_time > 0
-               UNION ALL SELECT slot, block_time FROM tt WHERE block_time > 0)
-           GROUP BY slot"""
+        f"""CREATE TABLE slot_time AS
+            SELECT slot, max(block_time) AS block_time FROM (
+                SELECT slot, block_time FROM read_parquet('{src("trades")}') WHERE block_time > 0
+                UNION ALL
+                SELECT slot, block_time FROM read_parquet('{src("token_transfers")}') WHERE block_time > 0
+            ) GROUP BY slot"""
     )
     smin, smax, bmin, bmax = con.execute(
         "SELECT min(slot), max(slot), min(block_time), max(block_time) FROM slot_time"
@@ -179,13 +173,13 @@ def run_epoch(
         dt.datetime.fromtimestamp(bmax, dt.timezone.utc).isoformat(),
     ]
 
-    def bt_fill(tbl: str) -> str:
+    def bt_fill_src(subq: str) -> str:
         return f"""SELECT r.* REPLACE (
                        CASE WHEN r.block_time > 0 THEN r.block_time
                             ELSE coalesce(s.block_time + CAST(round((r.slot - s.slot) * {slot_ms} / 1000.0) AS BIGINT),
                                           {bmin}) END AS block_time),
                        (r.block_time <= 0) AS block_time_filled
-                   FROM {tbl} r ASOF LEFT JOIN slot_time s ON r.slot >= s.slot"""
+                   FROM ({subq}) r ASOF LEFT JOIN slot_time s ON r.slot >= s.slot"""
 
     def write(name: str, sql: str, order: str) -> None:
         out_dir = f"{out_root}/{name}/part={part}"
@@ -199,9 +193,18 @@ def run_epoch(
         ).fetchone()[0]
         log(f"wrote {name}: {stats['rows'][name]}")
 
+    tr_subq = f"""SELECT
+          slot, tx_index, ix_index, inner_ix_index, venue, block_time, received_at_ms, tx_version,
+          pool_address, trader, (signer = trader) AS signer_is_trader, mint, is_buy,
+          leg_sol_lamports, leg_token_raw, trader_net_sol_lamports, token_decimals, is_left_censored,
+          post_sol_reserve, post_token_reserve, virtual_sol_reserve, virtual_token_reserve,
+          dlmm_active_bin_id, dlmm_bin_step, protocol_fee_bps, lp_fee_bps, creator_fee_bps,
+          tx_fee_lamports, priority_fee_lamports, jito_tip_lamports, compute_units, slippage_limit_raw,
+          program_ids, fee_accounts
+        FROM read_parquet('{src("trades")}') {venue_filter}"""
     write(
         "trades",
-        f"""WITH f AS ({bt_fill("tr")}),
+        f"""WITH f AS ({bt_fill_src(tr_subq)}),
                  d AS (SELECT * FROM f QUALIFY row_number() OVER (
                           PARTITION BY slot, tx_index, ix_index, inner_ix_index, venue
                           ORDER BY received_at_ms) = 1)
@@ -209,82 +212,81 @@ def run_epoch(
             FROM d""",
         "slot, tx_index, ix_index, inner_ix_index, venue",
     )
-    con.execute("DROP TABLE tr")
+    stats["raw_rows"]["trades"] = stats["rows"]["trades"]
+    rm_raw("trades")
 
+    tt_subq = f"""SELECT slot, tx_index, ix_index, inner_ix_index, block_time, received_at_ms,
+               mint, from_owner, to_owner, amount_raw, kind, is_swap_tx
+        FROM read_parquet('{src("token_transfers")}')"""
     write(
         "token_transfers",
-        f"""SELECT * FROM ({bt_fill("tt")}) QUALIFY row_number() OVER (
+        f"""SELECT * FROM ({bt_fill_src(tt_subq)}) QUALIFY row_number() OVER (
                 PARTITION BY slot, tx_index, ix_index, inner_ix_index ORDER BY received_at_ms) = 1""",
         "slot, tx_index, ix_index, inner_ix_index",
     )
-    con.execute("DROP TABLE tt")
+    stats["raw_rows"]["token_transfers"] = stats["rows"]["token_transfers"]
+    rm_raw("token_transfers")
 
-    con.execute(
-        f"""CREATE TABLE le AS SELECT slot, tx_index, ix_index, inner_ix_index, block_time, received_at_ms,
-                   venue, mint, pool_address, actor, kind, sol_delta_lamports, token_delta_raw,
-                   post_sol_reserve, post_token_reserve
-            FROM read_parquet('{src("liquidity_events")}') {venue_filter}"""
-    )
+    le_subq = f"""SELECT slot, tx_index, ix_index, inner_ix_index, block_time, received_at_ms,
+               venue, mint, pool_address, actor, kind, sol_delta_lamports, token_delta_raw,
+               post_sol_reserve, post_token_reserve
+        FROM read_parquet('{src("liquidity_events")}') {venue_filter}"""
     write(
         "liquidity_events",
-        f"""SELECT * FROM ({bt_fill("le")}) QUALIFY row_number() OVER (
+        f"""SELECT * FROM ({bt_fill_src(le_subq)}) QUALIFY row_number() OVER (
                 PARTITION BY slot, tx_index, ix_index, inner_ix_index, venue, kind ORDER BY received_at_ms) = 1""",
         "slot, tx_index, ix_index, inner_ix_index",
     )
-    con.execute("DROP TABLE le")
+    rm_raw("liquidity_events")
 
-    con.execute(
-        f"""CREATE TABLE cr AS SELECT * EXCLUDE (signature, raw_event_bytes, schema_version, collector_version)
-            FROM read_parquet('{src("creates")}')"""
-    )
+    cr_subq = f"""SELECT * EXCLUDE (signature, raw_event_bytes, schema_version, collector_version)
+        FROM read_parquet('{src("creates")}')"""
     write(
         "creates",
-        f"""SELECT * FROM ({bt_fill("cr")}) QUALIFY row_number() OVER (
+        f"""SELECT * FROM ({bt_fill_src(cr_subq)}) QUALIFY row_number() OVER (
                 PARTITION BY mint ORDER BY slot, tx_index) = 1""",
         "slot, tx_index",
     )
-    con.execute("DROP TABLE cr")
+    rm_raw("creates")
 
-    con.execute(
-        f"""CREATE TABLE mg AS SELECT * EXCLUDE (signature, schema_version, collector_version)
-            FROM read_parquet('{src("migrations")}')"""
-    )
+    mg_subq = f"""SELECT * EXCLUDE (signature, schema_version, collector_version)
+        FROM read_parquet('{src("migrations")}')"""
     write(
         "migrations",
-        f"""SELECT * FROM ({bt_fill("mg")}) QUALIFY row_number() OVER (
+        f"""SELECT * FROM ({bt_fill_src(mg_subq)}) QUALIFY row_number() OVER (
                 PARTITION BY mint, slot, tx_index ORDER BY received_at_ms) = 1""",
         "slot, tx_index",
     )
-    con.execute("DROP TABLE mg")
+    rm_raw("migrations")
 
-    con.execute(
-        f"""CREATE TABLE ft AS SELECT slot, tx_index, block_time, received_at_ms, venue, mint, err_code,
-                   is_buy, priority_fee_lamports, jito_tip_lamports, compute_units
-            FROM read_parquet('{src("failed_txs")}') {venue_filter}"""
-    )
-    stats["raw_rows"]["failed_txs"] = con.execute("SELECT count(*) FROM ft").fetchone()[0]
-    con.execute(
-        f"""CREATE TABLE ftd AS SELECT * FROM ({bt_fill("ft")})
-            QUALIFY row_number() OVER (PARTITION BY slot, tx_index, venue ORDER BY received_at_ms) = 1"""
-    )
-    con.execute("DROP TABLE ft")
+    # Old Faithful emits at most 1 FailedTxRow per (slot, tx_index) in decoder_of.rs, so
+    # stream-aggregate directly from Parquet without materializing a 90M-row temp table or
+    # running an 80GB external sort for a no-op QUALIFY dedup.
+    ft_subq = f"""SELECT slot, block_time, venue, mint, err_code, is_buy,
+               priority_fee_lamports, jito_tip_lamports, compute_units
+        FROM read_parquet('{src("failed_txs")}') {venue_filter}"""
+    stats["raw_rows"]["failed_txs"] = con.execute(
+        f"SELECT count(*) FROM read_parquet('{src('failed_txs')}') {venue_filter}"
+    ).fetchone()[0]
     write(
         "failed_1m",
-        """SELECT (block_time // 60) * 60000 AS minute_ms, venue, is_buy, err_code, count(*) AS n,
-                  quantile_disc(priority_fee_lamports, 0.5) AS prio_fee_p50,
-                  quantile_disc(jito_tip_lamports, 0.5) AS jito_tip_p50,
-                  quantile_disc(compute_units, 0.5) AS cu_p50
-           FROM ftd GROUP BY ALL""",
+        f"""WITH f AS ({bt_fill_src(ft_subq)})
+            SELECT (block_time // 60) * 60000 AS minute_ms, venue, is_buy, err_code, count(*) AS n,
+                   CAST(approx_quantile(priority_fee_lamports, 0.5) AS BIGINT) AS prio_fee_p50,
+                   CAST(approx_quantile(jito_tip_lamports, 0.5) AS BIGINT) AS jito_tip_p50,
+                   CAST(approx_quantile(compute_units, 0.5) AS BIGINT) AS cu_p50
+            FROM f GROUP BY 1, 2, 3, 4""",
         "minute_ms, venue",
     )
     write(
         "failed_mint_1m",
-        """SELECT mint, (block_time // 60) * 60000 AS minute_ms, venue, count(*) AS n,
-                  count(*) FILTER (WHERE is_buy) AS n_buy
-           FROM ftd WHERE mint IS NOT NULL GROUP BY ALL""",
+        f"""WITH f AS ({bt_fill_src(ft_subq)})
+            SELECT mint, (block_time // 60) * 60000 AS minute_ms, venue, count(*) AS n,
+                   count(*) FILTER (WHERE is_buy) AS n_buy
+            FROM f WHERE mint IS NOT NULL GROUP BY 1, 2, 3""",
         "minute_ms, mint",
     )
-    con.execute("DROP TABLE ftd")
+    rm_raw("failed_txs")
     write("slot_time", "SELECT slot, block_time FROM slot_time", "slot")
     con.close()
 
