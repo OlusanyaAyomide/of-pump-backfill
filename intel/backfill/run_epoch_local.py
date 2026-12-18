@@ -1,0 +1,361 @@
+"""Standalone zero-Modal-compute Old Faithful -> DuckDB 8-table Parquet -> Modal Volume runner.
+
+Works identically on GitHub Actions (free 4-vCPU/16GB), Google Colab Pro (High-RAM CPU),
+or local Mac. Produces 100% identical `/v1/` Parquet tables and `_done/eXXXX.json` metadata
+as `intel/jobs/backfill_to_volume.py`, then uploads atomically via Modal Python SDK
+(`batch_upload`) using `MODAL_TOKEN_ID` + `MODAL_TOKEN_SECRET` (or active local profile).
+
+Usage:
+  python intel/backfill/run_epoch_local.py --epoch 1022 --threads 4 --duckdb-mem 11GB
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import duckdb
+import modal
+
+VOLUME_NAME = "agreegator-intel-cache"
+ROOT_REMOTE = "/v1"
+
+
+def get_modal_volumes() -> list[tuple[str, modal.Volume]]:
+    vols: list[tuple[str, modal.Volume]] = []
+    tid1 = os.environ.get("MODAL_TOKEN_ID")
+    tsec1 = os.environ.get("MODAL_TOKEN_SECRET")
+    if tid1 and tsec1:
+        c1 = modal.Client.from_credentials(tid1, tsec1)
+        vols.append(("acct1", modal.Volume.from_name(VOLUME_NAME, create_if_missing=True, client=c1)))
+    else:
+        vols.append(("default", modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)))
+
+    tid2 = os.environ.get("MODAL_ACCT2_TOKEN_ID")
+    tsec2 = os.environ.get("MODAL_ACCT2_TOKEN_SECRET")
+    if tid2 and tsec2:
+        c2 = modal.Client.from_credentials(tid2, tsec2)
+        vols.append(("acct2", modal.Volume.from_name(VOLUME_NAME, create_if_missing=True, client=c2)))
+    return vols
+
+
+def remote_done_exists(vol: modal.Volume, part: str) -> bool:
+    try:
+        entries = vol.listdir(f"{ROOT_REMOTE}/_done/{part}.json")
+        return len(entries) > 0
+    except Exception:
+        return False
+
+
+def find_extractor(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    candidates = [
+        "/usr/local/bin/old-faithful-extractor",
+        str(Path(__file__).resolve().parent / "rust_extractor" / "target" / "release" / "old-faithful-extractor"),
+    ]
+    for c in candidates:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    raise FileNotFoundError(f"old-faithful-extractor binary not found in {candidates}")
+
+
+def run_epoch(
+    epoch: int,
+    *,
+    threads: int = 4,
+    duckdb_mem: str = "11GB",
+    pump_only: bool = True,
+    force: bool = False,
+    extractor_bin: str | None = None,
+    max_slots: int | None = None,
+    no_upload: bool = False,
+) -> dict:
+    t0 = time.time()
+    part = f"e{epoch}"
+
+    def log(msg: str) -> None:
+        print(f"[{part} {time.time() - t0:7.1f}s] {msg}", flush=True)
+
+    vols = [] if no_upload else get_modal_volumes()
+    target_vols = []
+    for label, v in vols:
+        if not force and remote_done_exists(v, part):
+            log(f"[{label}] already has _done/{part}.json")
+        else:
+            target_vols.append((label, v))
+    if not no_upload and not target_vols:
+        log("already exists on all configured Modal Volumes, skipping.")
+        return {"part": part, "skipped": True}
+
+    bin_path = find_extractor(extractor_bin)
+    raw_dir = f"/tmp/of_extract_e{epoch}"
+    duck_tmp = f"/tmp/duck_tmp_e{epoch}"
+    out_root = f"/tmp/out_e{epoch}"
+    db_path = f"/tmp/work_{part}_{int(t0)}.duckdb"
+
+    for d in (raw_dir, duck_tmp, out_root):
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d, exist_ok=True)
+
+    # 1. Stream Old Faithful -> local raw Parquet (--no-s3, --pump-only)
+    cmd = [bin_path, "--epoch", str(epoch), "--threads", str(threads), "--no-s3"]
+    if pump_only:
+        cmd.append("--pump-only")
+    if max_slots is not None:
+        cmd.extend(["--max-slots", str(max_slots)])
+
+    log(f"launching: {' '.join(cmd)}")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        if (
+            "progress" in line.lower()
+            or "SUMMARY" in line
+            or "ERROR" in line
+            or "Starting" in line
+            or "WARN" in line
+        ):
+            print(line, end="", flush=True)
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"Extractor exited with code {rc} for epoch {epoch}")
+    log("extraction complete; compacting into 8-table /v1/ schema with DuckDB")
+
+    # 2. Compact with DuckDB (exact 1:1 parity with intel/jobs/backfill_to_volume.py)
+    con = duckdb.connect(db_path)
+    con.execute(f"SET temp_directory='{duck_tmp}'")
+    con.execute(f"SET memory_limit='{duckdb_mem}'")
+    con.execute("SET preserve_insertion_order=false")
+
+    def src(tbl: str) -> str:
+        return f"{raw_dir}/{tbl}_e{epoch}_p*.parquet"
+
+    venue_filter = "WHERE venue IN ('pumpfun', 'pumpswap')" if pump_only else ""
+    stats: dict = {"part": part, "complete": True, "pump_only": pump_only, "rows": {}, "raw_rows": {}}
+
+    con.execute(
+        f"""CREATE TABLE tr AS SELECT
+              slot, tx_index, ix_index, inner_ix_index, venue, block_time, received_at_ms, tx_version,
+              pool_address, trader, (signer = trader) AS signer_is_trader, mint, is_buy,
+              leg_sol_lamports, leg_token_raw, trader_net_sol_lamports, token_decimals, is_left_censored,
+              post_sol_reserve, post_token_reserve, virtual_sol_reserve, virtual_token_reserve,
+              dlmm_active_bin_id, dlmm_bin_step, protocol_fee_bps, lp_fee_bps, creator_fee_bps,
+              tx_fee_lamports, priority_fee_lamports, jito_tip_lamports, compute_units, slippage_limit_raw,
+              program_ids, fee_accounts
+            FROM read_parquet('{src("trades")}') {venue_filter}"""
+    )
+    stats["raw_rows"]["trades"] = con.execute("SELECT count(*) FROM tr").fetchone()[0]
+
+    con.execute(
+        f"""CREATE TABLE tt AS SELECT slot, tx_index, ix_index, inner_ix_index, block_time, received_at_ms,
+                   mint, from_owner, to_owner, amount_raw, kind, is_swap_tx
+            FROM read_parquet('{src("token_transfers")}')"""
+    )
+    stats["raw_rows"]["token_transfers"] = con.execute("SELECT count(*) FROM tt").fetchone()[0]
+
+    con.execute(
+        """CREATE TABLE slot_time AS
+           SELECT slot, max(block_time) AS block_time FROM (
+               SELECT slot, block_time FROM tr WHERE block_time > 0
+               UNION ALL SELECT slot, block_time FROM tt WHERE block_time > 0)
+           GROUP BY slot"""
+    )
+    smin, smax, bmin, bmax = con.execute(
+        "SELECT min(slot), max(slot), min(block_time), max(block_time) FROM slot_time"
+    ).fetchone()
+    slot_ms = 1000.0 * (bmax - bmin) / max(1, smax - smin)
+    stats["slot_ms"] = round(slot_ms, 1)
+    stats["slot_range"] = [smin, smax]
+    stats["block_time_range_utc"] = [
+        dt.datetime.fromtimestamp(bmin, dt.timezone.utc).isoformat(),
+        dt.datetime.fromtimestamp(bmax, dt.timezone.utc).isoformat(),
+    ]
+
+    def bt_fill(tbl: str) -> str:
+        return f"""SELECT r.* REPLACE (
+                       CASE WHEN r.block_time > 0 THEN r.block_time
+                            ELSE coalesce(s.block_time + CAST(round((r.slot - s.slot) * {slot_ms} / 1000.0) AS BIGINT),
+                                          {bmin}) END AS block_time),
+                       (r.block_time <= 0) AS block_time_filled
+                   FROM {tbl} r ASOF LEFT JOIN slot_time s ON r.slot >= s.slot"""
+
+    def write(name: str, sql: str, order: str) -> None:
+        out_dir = f"{out_root}/{name}/part={part}"
+        os.makedirs(out_dir, exist_ok=True)
+        con.execute(
+            f"""COPY ({sql} ORDER BY {order}) TO '{out_dir}/data.parquet'
+                (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 250000)"""
+        )
+        stats["rows"][name] = con.execute(
+            f"SELECT count(*) FROM read_parquet('{out_dir}/data.parquet')"
+        ).fetchone()[0]
+        log(f"wrote {name}: {stats['rows'][name]}")
+
+    write(
+        "trades",
+        f"""WITH f AS ({bt_fill("tr")}),
+                 d AS (SELECT * FROM f QUALIFY row_number() OVER (
+                          PARTITION BY slot, tx_index, ix_index, inner_ix_index, venue
+                          ORDER BY received_at_ms) = 1)
+            SELECT *, (count(*) OVER (PARTITION BY slot, tx_index, ix_index, inner_ix_index) > 1) AS is_multihop
+            FROM d""",
+        "slot, tx_index, ix_index, inner_ix_index, venue",
+    )
+    con.execute("DROP TABLE tr")
+
+    write(
+        "token_transfers",
+        f"""SELECT * FROM ({bt_fill("tt")}) QUALIFY row_number() OVER (
+                PARTITION BY slot, tx_index, ix_index, inner_ix_index ORDER BY received_at_ms) = 1""",
+        "slot, tx_index, ix_index, inner_ix_index",
+    )
+    con.execute("DROP TABLE tt")
+
+    con.execute(
+        f"""CREATE TABLE le AS SELECT slot, tx_index, ix_index, inner_ix_index, block_time, received_at_ms,
+                   venue, mint, pool_address, actor, kind, sol_delta_lamports, token_delta_raw,
+                   post_sol_reserve, post_token_reserve
+            FROM read_parquet('{src("liquidity_events")}') {venue_filter}"""
+    )
+    write(
+        "liquidity_events",
+        f"""SELECT * FROM ({bt_fill("le")}) QUALIFY row_number() OVER (
+                PARTITION BY slot, tx_index, ix_index, inner_ix_index, venue, kind ORDER BY received_at_ms) = 1""",
+        "slot, tx_index, ix_index, inner_ix_index",
+    )
+    con.execute("DROP TABLE le")
+
+    con.execute(
+        f"""CREATE TABLE cr AS SELECT * EXCLUDE (signature, raw_event_bytes, schema_version, collector_version)
+            FROM read_parquet('{src("creates")}')"""
+    )
+    write(
+        "creates",
+        f"""SELECT * FROM ({bt_fill("cr")}) QUALIFY row_number() OVER (
+                PARTITION BY mint ORDER BY slot, tx_index) = 1""",
+        "slot, tx_index",
+    )
+    con.execute("DROP TABLE cr")
+
+    con.execute(
+        f"""CREATE TABLE mg AS SELECT * EXCLUDE (signature, schema_version, collector_version)
+            FROM read_parquet('{src("migrations")}')"""
+    )
+    write(
+        "migrations",
+        f"""SELECT * FROM ({bt_fill("mg")}) QUALIFY row_number() OVER (
+                PARTITION BY mint, slot, tx_index ORDER BY received_at_ms) = 1""",
+        "slot, tx_index",
+    )
+    con.execute("DROP TABLE mg")
+
+    con.execute(
+        f"""CREATE TABLE ft AS SELECT slot, tx_index, block_time, received_at_ms, venue, mint, err_code,
+                   is_buy, priority_fee_lamports, jito_tip_lamports, compute_units
+            FROM read_parquet('{src("failed_txs")}') {venue_filter}"""
+    )
+    stats["raw_rows"]["failed_txs"] = con.execute("SELECT count(*) FROM ft").fetchone()[0]
+    con.execute(
+        f"""CREATE TABLE ftd AS SELECT * FROM ({bt_fill("ft")})
+            QUALIFY row_number() OVER (PARTITION BY slot, tx_index, venue ORDER BY received_at_ms) = 1"""
+    )
+    con.execute("DROP TABLE ft")
+    write(
+        "failed_1m",
+        """SELECT (block_time // 60) * 60000 AS minute_ms, venue, is_buy, err_code, count(*) AS n,
+                  quantile_disc(priority_fee_lamports, 0.5) AS prio_fee_p50,
+                  quantile_disc(jito_tip_lamports, 0.5) AS jito_tip_p50,
+                  quantile_disc(compute_units, 0.5) AS cu_p50
+           FROM ftd GROUP BY ALL""",
+        "minute_ms, venue",
+    )
+    write(
+        "failed_mint_1m",
+        """SELECT mint, (block_time // 60) * 60000 AS minute_ms, venue, count(*) AS n,
+                  count(*) FILTER (WHERE is_buy) AS n_buy
+           FROM ftd WHERE mint IS NOT NULL GROUP BY ALL""",
+        "minute_ms, mint",
+    )
+    con.execute("DROP TABLE ftd")
+    write("slot_time", "SELECT slot, block_time FROM slot_time", "slot")
+    con.close()
+
+    # Remove raw_dir immediately to free disk before upload
+    shutil.rmtree(raw_dir, ignore_errors=True)
+    shutil.rmtree(duck_tmp, ignore_errors=True)
+    if os.path.exists(db_path):
+        os.remove(db_path)
+
+    stats["elapsed_sec"] = round(time.time() - t0, 1)
+    stats["built_at_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    done_local = f"{out_root}/{part}.json"
+    with open(done_local, "w") as f:
+        json.dump(stats, f, indent=1)
+
+    # 3. Atomic batch upload straight into all configured Modal Volumes
+    if target_vols:
+        tables = sorted(d for d in os.listdir(out_root) if os.path.isdir(f"{out_root}/{d}"))
+        total_bytes = sum(
+            os.path.getsize(f"{out_root}/{name}/part={part}/data.parquet") for name in tables
+        )
+        for label, vol in target_vols:
+            log(f"[{label}] uploading {len(tables)} tables ({total_bytes / 1e9:.2f} GB) + _done/{part}.json...")
+            tu = time.time()
+            for attempt in range(1, 5):
+                try:
+                    with vol.batch_upload(force=True) as batch:
+                        for name in tables:
+                            batch.put_file(
+                                f"{out_root}/{name}/part={part}/data.parquet",
+                                f"{ROOT_REMOTE}/{name}/part={part}/data.parquet",
+                            )
+                        batch.put_file(done_local, f"{ROOT_REMOTE}/_done/{part}.json")
+                    break
+                except Exception as exc:
+                    log(f"WARN [{label}] upload attempt {attempt} failed: {exc}")
+                    if attempt == 4:
+                        raise
+                    time.sleep(5 * attempt)
+            log(f"[{label}] uploaded & committed in {time.time() - tu:.1f}s")
+        shutil.rmtree(out_root, ignore_errors=True)
+    else:
+        log(f"--no-upload set; compacted Parquet left in {out_root}")
+
+    return stats
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--epoch", type=int, required=True)
+    ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--duckdb-mem", default="11GB")
+    ap.add_argument("--full-venues", action="store_true", help="Disable --pump-only filter")
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--extractor-bin", default=None)
+    ap.add_argument("--max-slots", type=int, default=None)
+    ap.add_argument("--no-upload", action="store_true")
+    args = ap.parse_args()
+
+    res = run_epoch(
+        args.epoch,
+        threads=args.threads,
+        duckdb_mem=args.duckdb_mem,
+        pump_only=not args.full_venues,
+        force=args.force,
+        extractor_bin=args.extractor_bin,
+        max_slots=args.max_slots,
+        no_upload=args.no_upload,
+    )
+    print(json.dumps(res, indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    main()

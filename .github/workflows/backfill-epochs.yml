@@ -1,0 +1,117 @@
+name: Backfill Old Faithful Epochs to Modal Volume
+
+on:
+  workflow_dispatch:
+    inputs:
+      epochs:
+        description: "Epochs to backfill (e.g. '1020-1030' or '1022,1023,1024')"
+        required: true
+        type: string
+      max_parallel:
+        description: "Max concurrent epoch jobs (recommend 6-8)"
+        required: false
+        default: "8"
+        type: string
+      force:
+        description: "Overwrite epochs that already have _done/eXXXX.json on Modal"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      epochs_json: ${{ steps.parse.outputs.epochs_json }}
+    steps:
+      - id: parse
+        shell: python
+        run: |
+          import json, os
+          spec = """${{ inputs.epochs }}"""
+          out = []
+          for part in spec.split(","):
+              part = part.strip()
+              if not part:
+                  continue
+              if "-" in part:
+                  lo, hi = part.split("-", 1)
+                  out.extend(range(int(lo), int(hi) + 1))
+              else:
+                  out.append(int(part))
+          epochs = sorted(set(out))
+          print("Planned epochs:", epochs)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"epochs_json={json.dumps(epochs)}\n")
+
+  build_extractor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache compiled old-faithful-extractor binary
+        id: cache-bin
+        uses: actions/cache@v4
+        with:
+          path: /tmp/bin/old-faithful-extractor
+          key: of-extractor-${{ runner.os }}-${{ hashFiles('intel/backfill/rust_extractor/Cargo.toml', 'intel/backfill/rust_extractor/src/**') }}
+
+      - name: Install build deps & compile Rust extractor
+        if: steps.cache-bin.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config libssl-dev protobuf-compiler cmake clang libclang-dev
+          cd intel/backfill/rust_extractor
+          cargo fetch
+          python3 -c "import glob; f=glob.glob('/home/runner/.cargo/registry/src/*/jetstreamer-firehose-0.8.1/src/firehose.rs')[0]; s=open(f).read(); old='if reassembled_rewards.is_empty() {'; assert old in s; s=s.replace(old, 'return Ok(DecodedRewards::empty()); #[allow(unreachable_code)] if reassembled_rewards.is_empty() {', 1); open(f,'w').write(s); print('Patched', f)"
+          cargo build --release
+          mkdir -p /tmp/bin
+          cp target/release/old-faithful-extractor /tmp/bin/old-faithful-extractor
+
+  backfill:
+    needs: [plan, build_extractor]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        epoch: ${{ fromJson(needs.plan.outputs.epochs_json) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk space (~25 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift || true
+          df -h /
+
+      - name: Restore compiled old-faithful-extractor binary
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/bin/old-faithful-extractor
+          key: of-extractor-${{ runner.os }}-${{ hashFiles('intel/backfill/rust_extractor/Cargo.toml', 'intel/backfill/rust_extractor/src/**') }}
+
+      - name: Install Python deps (duckdb + modal)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet duckdb==2.0.1 modal
+
+      - name: Extract, compact & upload epoch e${{ matrix.epoch }} to Modal Volumes
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          MODAL_ACCT2_TOKEN_ID: ${{ secrets.MODAL_ACCT2_TOKEN_ID }}
+          MODAL_ACCT2_TOKEN_SECRET: ${{ secrets.MODAL_ACCT2_TOKEN_SECRET }}
+        run: |
+          chmod +x /tmp/bin/old-faithful-extractor
+          FORCE_FLAG=""
+          if [ "${{ inputs.force }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python intel/backfill/run_epoch_local.py \
+            --epoch ${{ matrix.epoch }} \
+            --threads 4 \
+            --duckdb-mem 11GB \
+            --extractor-bin /tmp/bin/old-faithful-extractor \
+            $FORCE_FLAG

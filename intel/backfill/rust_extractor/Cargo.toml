@@ -1,0 +1,39 @@
+[package]
+name = "old-faithful-extractor"
+version = "0.1.0"
+edition = "2024"
+description = "High-throughput Old Faithful (Jetstreamer) -> 6-table zstd Parquet -> S3 extractor"
+
+[dependencies]
+anyhow = "1.0"
+arrow = { version = "55", default-features = false }
+base64 = "0.22"
+bs58 = "0.5"
+chrono = { version = "0.4", features = ["serde"] }
+dashmap = "6"
+hex = "0.4"
+hmac = "0.12"
+jetstreamer-firehose = "0.8.1"
+parquet = { version = "55", default-features = false, features = ["arrow", "zstd"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rustls = { version = "0.23", features = ["ring"] }
+serde_json = "1.0"
+sha2 = "0.10"
+solana-accounts-db = "=4.2.2"
+solana-entry = "=4.2.2"
+solana-geyser-plugin-manager = "=4.2.2"
+solana-ledger = "=4.2.2"
+solana-message = { version = "4", features = ["wincode"] }
+solana-rpc = "=4.2.2"
+solana-runtime = "=4.2.2"
+solana-storage-proto = "=4.2.2"
+solana-transaction = { version = "4", features = ["wincode"] }
+solana-transaction-status = "=4.2.2"
+tokio = { version = "1.40", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
