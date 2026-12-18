@@ -10,7 +10,7 @@ on:
       max_parallel:
         description: "Max concurrent epoch jobs (GitHub Free allows up to 20)"
         required: false
-        default: "18"
+        default: "20"
         type: string
       force:
         description: "Overwrite epochs that already have _done/eXXXX.json on Modal"
@@ -79,7 +79,7 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 18
+      max-parallel: 20
       matrix:
         epoch: ${{ fromJson(needs.plan.outputs.epochs_json) }}
     steps:
